@@ -18,6 +18,7 @@ import {
   refreshDaemonLock,
   releaseDaemonLock,
   rotateLedgerIfLarge,
+  settleFileLocks,
   trimCapturedLogs,
   type DaemonLock,
   type DaemonLockHolder,
@@ -36,6 +37,7 @@ const NON_TERMINAL_JOB_STATUSES: JobStatus[] = ["queued", "resolving-context", "
 const MS_PER_DAY = 86_400_000;
 const MIN_PRESSURE_GC_SPACING_MS = 60_000;
 const STOP_BACKGROUND_WAIT_MS = 5_000;
+const STOP_LOCK_WAIT_MS = 500;
 let daemonProcessGuardsInstalled = false;
 
 export class DaemonRefusedError extends Error {
@@ -643,6 +645,8 @@ export async function runForeground(onFatal: (error: unknown) => void): Promise<
   await daemon.start();
   const stop = async () => {
     await daemon.stop();
+    const stillHeld = await settleFileLocks(STOP_LOCK_WAIT_MS);
+    if (stillHeld > 0) await daemon.logProcessGuard(`exiting with ${stillHeld} file locks still held after ${STOP_LOCK_WAIT_MS} ms`);
     process.exit(0);
   };
   process.once("SIGINT", () => void stop());

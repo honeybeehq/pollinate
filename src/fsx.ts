@@ -226,6 +226,7 @@ export function isEnoent(error: unknown): boolean {
 
 const LOCK_STALE_MS = 15 * 60_000;
 const LOCK_HEARTBEAT_MS = 10_000;
+const heldLockBodies = new Set<Promise<unknown>>();
 
 export async function withFileLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -253,18 +254,52 @@ export async function withFileLock<T>(path: string, fn: () => Promise<T>): Promi
   }, LOCK_HEARTBEAT_MS);
   heartbeat.unref?.();
 
+  const body = (async () => {
+    try {
+      return await fn();
+    } finally {
+      clearInterval(heartbeat);
+      await unlinkOwnedLock(path, token);
+    }
+  })();
+  heldLockBodies.add(body);
   try {
-    return await fn();
+    return await body;
   } finally {
-    clearInterval(heartbeat);
-    await unlinkOwnedLock(path, token);
+    heldLockBodies.delete(body);
   }
+}
+
+export async function settleFileLocks(boundMs: number): Promise<number> {
+  const deadline = Date.now() + boundMs;
+  while (heldLockBodies.size > 0) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled([...heldLockBodies]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, remainingMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  return heldLockBodies.size;
 }
 
 async function removeStaleLock(path: string): Promise<void> {
   const info = await stat(path).catch(() => undefined);
   if (!info) return;
-  if (Date.now() - info.mtimeMs > LOCK_STALE_MS) await unlink(path).catch(() => undefined);
+  const token = await readLockToken(path).catch(() => undefined);
+  const ownerDead = token !== undefined && lockOwnerDead(token);
+  if (!ownerDead && Date.now() - info.mtimeMs <= LOCK_STALE_MS) return;
+  if ((await readLockToken(path).catch(() => undefined)) !== token) return;
+  await unlink(path).catch(() => undefined);
+}
+
+function lockOwnerDead(token: string): boolean {
+  const pid = Number(token.split(":", 1)[0]);
+  return Number.isInteger(pid) && pid > 0 && !processAlive(pid);
 }
 
 async function refreshOwnedLock(path: string, token: string): Promise<void> {
