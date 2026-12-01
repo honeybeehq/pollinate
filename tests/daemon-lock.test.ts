@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
-import { utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { readDaemonRuns } from "../src/daemon-health.js";
 import { PollinateDaemon } from "../src/daemon.js";
-import { acquireDaemonLock, daemonLockPath, readDaemonLock, refreshDaemonLock, releaseDaemonLock } from "../src/fsx.js";
+import { acquireDaemonLock, daemonLockPath, readDaemonLock, refreshDaemonLock, releaseDaemonLock, settleFileLocks, withFileLock } from "../src/fsx.js";
 import type { PollinateStore } from "../src/store.js";
 import { trigger, withTempStore } from "./helpers.js";
 
@@ -30,6 +30,29 @@ async function deadPid(): Promise<number> {
   await new Promise((resolve) => child.once("exit", resolve));
   if (!child.pid) throw new Error("child had no pid");
   return child.pid;
+}
+
+async function settlesWithin<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`did not settle within ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function writeLock(path: string, token: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${token}\n${new Date().toISOString()}\n`);
 }
 
 async function busyPort(): Promise<{ port: number; server: Server }> {
@@ -147,6 +170,73 @@ describe("daemon store lock", () => {
       } finally {
         await releaseDaemonLock(attempt.lock);
       }
+    });
+  });
+});
+
+describe("file locks", () => {
+  test("locks left by a dead pid do not hold up the daemon's start", async () => {
+    await withTempStore(async (store, root) => {
+      await writeFile(join(root, "pollinate.toml"), DAEMON_CONFIG);
+      const stamp = new Date(Date.now() - 120_000).toISOString();
+      await store.saveJob({ id: "ST.abc", triggerId: "removed", deliveryId: "removed:1", source: "manual", status: "running", context: {}, queuedAt: stamp, startedAt: stamp, attempt: 1 });
+      await writeFile(store.deliveriesSeenPath(), JSON.stringify({ removed: { "removed:1": Date.now() } }));
+      const crashed = `${await deadPid()}:crashed`;
+      const locks = [store.deliveriesSeenLockPath(), store.triggerHealthLockPath(), store.jobLockPath("ST.abc")];
+      for (const lock of locks) await writeLock(lock, crashed);
+      const daemon = new PollinateDaemon(store);
+      await settlesWithin(daemon.start(), 2_000);
+      try {
+        expect(await store.readDeliveriesSeen()).toEqual({});
+        expect(await store.getJob("ST.abc")).toMatchObject({ status: "errored", error: expect.stringMatching(/daemon restarted mid-execution/) });
+        for (const lock of locks) await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await daemon.stop();
+      }
+    });
+  });
+
+  test("a lock held by a live pid, or not yet written, is still respected", async () => {
+    await withTempStore(async (store) => {
+      for (const held of [`${process.ppid}:held\n${new Date().toISOString()}\n`, ""]) {
+        const lock = store.deliveriesSeenLockPath();
+        await writeFile(lock, held);
+        let acquired = false;
+        const waiting = withFileLock(lock, async () => {
+          acquired = true;
+        });
+        await sleep(300);
+        expect(acquired).toBe(false);
+        expect(await readFile(lock, "utf8")).toBe(held);
+        await unlink(lock);
+        await settlesWithin(waiting, 1_000);
+        expect(acquired).toBe(true);
+      }
+    });
+  });
+
+  test("settleFileLocks waits for a lock body to finish and release its lock", async () => {
+    await withTempStore(async (store) => {
+      const lock = store.triggerHealthLockPath();
+      const body = withFileLock(lock, () => sleep(200));
+      await sleep(20);
+      const started = Date.now();
+      expect(await settleFileLocks(1_000)).toBe(0);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+      await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+      await body;
+    });
+  });
+
+  test("settleFileLocks gives up at its bound", async () => {
+    await withTempStore(async (store) => {
+      const body = withFileLock(store.triggerHealthLockPath(), () => sleep(1_000));
+      await sleep(20);
+      const started = Date.now();
+      expect(await settleFileLocks(100)).toBe(1);
+      expect(Date.now() - started).toBeLessThan(500);
+      await body;
+      expect(await settleFileLocks(100)).toBe(0);
     });
   });
 });
