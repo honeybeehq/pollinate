@@ -536,7 +536,7 @@ export class ActionExecutor {
       const agent = action.agent ?? action.bee;
       if (!agent) throw new Error("honeybee spawn requires agent");
       const name = action.name ?? `pol-${(deliveryId ?? Date.now().toString(36)).replace(/[^A-Za-z0-9._:-]+/g, "-")}`;
-      const spawnArgs = ["spawn", name, "--agent", agent, "--no-parent", ...idempotencyArgs(deliveryId, "spawn"), "--json"];
+      const spawnArgs = ["spawn", name, "--agent", agent, ...idempotencyArgs(deliveryId, "spawn"), "--json"];
       if (spawnCwd) spawnArgs.push("--cwd", spawnCwd);
       const account = action.account ?? action.home;
       if (account) spawnArgs.push("--account", account);

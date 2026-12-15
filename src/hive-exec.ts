@@ -31,6 +31,7 @@ export type HiveExecOptions = ExecOptions & {
 };
 
 export const DEFAULT_HIVE_BIN = "hive";
+export const HIVE_IDENTITY_ENV = ["HIVE_BEE", "HIVE_BEE_ID", "HIVE_SESSION_ID", "HIVE_PARENT"] as const;
 const HIVE_PROBE_TIMEOUT_MS = 2_000;
 
 export type HiveJsonError = { code: string; message: string };
@@ -58,7 +59,7 @@ export async function execHive(args: string[], options: HiveExecOptions): Promis
   const observer = observerScope.getStore();
   let firstRefusedAt = 0;
   for (let attempt = 1; ; attempt += 1) {
-    const result = await execArgv(bin, args, execOptions);
+    const result = await execArgv(bin, args, { ...execOptions, unsetEnv: HIVE_IDENTITY_ENV });
     const refusal = daemonStartingRefusal(args, result);
     if (!refusal) return result;
     const now = Date.now();
@@ -175,7 +176,7 @@ export async function probeHive(bin: string | undefined, execution?: ExecutionPr
   const path = resolveHiveBin(bin, execution) ?? null;
   if (!path) return { path, version: null, ok: false, error: `${bin ?? DEFAULT_HIVE_BIN} not found on the execution PATH` };
   try {
-    const result = await execArgv(path, ["--version", "--json"], { timeoutMs: HIVE_PROBE_TIMEOUT_MS, execution });
+    const result = await execArgv(path, ["--version", "--json"], { timeoutMs: HIVE_PROBE_TIMEOUT_MS, execution, unsetEnv: HIVE_IDENTITY_ENV });
     if (result.timedOut) return { path, version: null, ok: false, error: `timed out after ${HIVE_PROBE_TIMEOUT_MS}ms` };
     const version = parseVersion(result.stdout);
     if (result.exitCode !== 0 || !version) {

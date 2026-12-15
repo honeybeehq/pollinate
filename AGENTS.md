@@ -298,7 +298,7 @@ message. Sequence steps get their own key (`<delivery id>.s<n>:…`).
 - `spawn`: `agent` (required; alias `bee`), `name?`, `account?` (alias
   `home`), `tags?` (array), `title?`, `colony?` (adds the tag
   `colony=<colony>`), `cwd?`, `yolo?`, `args?`, `message?` (alias `prompt`),
-  `timeout?`. Runs `hive spawn <name> --agent <agent> --no-parent
+  `timeout?`. Runs `hive spawn <name> --agent <agent>
   --idempotency-key <delivery id>:spawn --json`, adding `--cwd`, `--account`,
   `--title`, one `--tag` per tag and one `--arg <value>` per entry of `args`
   (`yolo = true` prepends the harness's own bypass flag). `name` defaults to
@@ -316,6 +316,17 @@ message. Sequence steps get their own key (`<delivery id>.s<n>:…`).
   bee is already stopped) counts as success with result
   `{stopped: false, alreadyStopped: true}`, so router `onClose` closes the
   binding.
+- No parent or sender claim. Honeybee refuses `--no-parent` and `--parent`
+  (`caller_not_trusted`) unless the caller is the registered Apiary service,
+  and refuses `--sender-kind automation` on a send attributed to a bee. So
+  Pollinate passes neither, and runs every hive child (actions, context
+  sources, the router, `hive --version` and `hive health` probes) without
+  `HIVE_BEE`, `HIVE_BEE_ID`, `HIVE_SESSION_ID` and `HIVE_PARENT`: the hive CLI
+  turns `HIVE_BEE_ID` into a spawn parent and `HIVE_BEE_ID`/`HIVE_SESSION_ID`
+  into a send sender. `HIVE_V2_DATA_DIR` and `HIVE_V2_SOCKET_PATH` stay; they
+  pick the daemon. Honeybee still attributes a spawn to a bee found in the
+  calling process's ancestry, so a daemon under launchd spawns parentless
+  bees, while `pol` run from a bee's own shell spawns children of that bee.
 - A message whose first character is `-` is sent with one leading space:
   `hive` reads any `--…` token as a flag and `send` ignores a body after `--`.
 - Failures: hive prints `{"error":{"code","message"}}` on stdout under

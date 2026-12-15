@@ -20,7 +20,7 @@ import {
   withFileLock,
   writeJson,
 } from "./fsx.js";
-import { probeHive, triggerUsesHive, type HiveProbe } from "./hive-exec.js";
+import { HIVE_IDENTITY_ENV, probeHive, triggerUsesHive, type HiveProbe } from "./hive-exec.js";
 import { DEFAULT_BINDING_RETENTION } from "./router-gc.js";
 import { execArgv } from "./process.js";
 import { readBuildCommit, type BuildCommit } from "./build-info.js";
@@ -359,7 +359,7 @@ async function checkHive(ctx: Context): Promise<void> {
 
 async function checkHiveHealth(ctx: Context, probe: HiveProbe, needed: boolean): Promise<void> {
   if (!probe.path) return;
-  const result = await execArgv(probe.path, ["health", "--json"], { timeoutMs: HIVE_HEALTH_TIMEOUT_MS, execution: ctx.config.execution }).catch((error: unknown) => ({
+  const result = await execArgv(probe.path, ["health", "--json"], { timeoutMs: HIVE_HEALTH_TIMEOUT_MS, execution: ctx.config.execution, unsetEnv: HIVE_IDENTITY_ENV }).catch((error: unknown) => ({
     exitCode: null,
     signal: null,
     stdout: "",

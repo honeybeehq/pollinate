@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { ActionExecutor, ActionFailure, isValidHiveHandle } from "../src/actions.js";
 import { pathExists } from "../src/fsx.js";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { installHiveStub, withTempStore } from "./helpers.js";
 
@@ -47,7 +48,7 @@ describe("ActionExecutor honeybee argv execution", () => {
         });
         expect(result.handle).toBe("review-1");
         const log = await hive.log();
-        expect(log).toContain("spawn review-1 --agent codex --no-parent");
+        expect(log).toContain("spawn review-1 --agent codex");
         expect(log).toContain("send review-1 start reviewing");
       } finally {
         hive.restore();
@@ -154,9 +155,55 @@ describe("ActionExecutor hive contract", () => {
           execution,
         );
         const log = await hive.log();
-        expect(log).toContain("spawn r-1 --agent codex --no-parent --idempotency-key t:d1:spawn --json --account work --title T --tag a --tag colony=ops");
+        expect(log).toContain("spawn r-1 --agent codex --idempotency-key t:d1:spawn --json --account work --title T --tag a --tag colony=ops");
         expect(log).toContain("send r-1 go --sender-kind automation --idempotency-key t:d1:seed --json");
       } finally {
+        hive.restore();
+      }
+    });
+  });
+
+  test("spawn, send and stop make no parent or sender claim and run hive without the calling bee's identity env", async () => {
+    await withTempStore(async (store, root) => {
+      const argvLog = join(root, "hive.log");
+      const envLog = join(root, "hive.env");
+      const hive = await installHiveStub(root, {
+        script: `#!/bin/sh
+echo "$@" >> "${argvLog}"
+env | grep -E '^HIVE_(BEE|BEE_ID|SESSION_ID|PARENT|V2_DATA_DIR)=' | sort | tr '\\n' ' ' >> "${envLog}"
+echo >> "${envLog}"
+if [ "$1" = "spawn" ]; then printf '{"beeId":"%s"}\\n' "$2"; fi
+`,
+      });
+      const ambient = { HIVE_BEE: "caller", HIVE_BEE_ID: "caller-id", HIVE_SESSION_ID: "caller-id", HIVE_PARENT: "grandparent-id", HIVE_V2_DATA_DIR: "/tmp/hive-data" };
+      const saved = Object.fromEntries(Object.keys(ambient).map((name) => [name, process.env[name]]));
+      Object.assign(process.env, ambient);
+      try {
+        const executor = new ActionExecutor(store, { contextTimeoutMs: 1000, commandTimeoutMs: 10_000 });
+        await executor.executeAction({ kind: "honeybee", run: "spawn", agent: "codex", name: "r-1", message: "go" }, undefined, execution);
+        await executor.executeAction({ kind: "honeybee", run: "send", target: "r-1", message: "more" }, undefined, execution);
+        await executor.executeAction({ kind: "honeybee", run: "stop", target: "r-1" }, undefined, execution);
+        const profiled = new ActionExecutor(store, {
+          contextTimeoutMs: 1000,
+          commandTimeoutMs: 10_000,
+          execution: { shell: "/bin/sh", shellArgs: ["-c"], inheritEnv: true, env: { HIVE_BEE_ID: "profile-id" } },
+        });
+        await profiled.executeAction({ kind: "honeybee", run: "send", target: "r-1", message: "again" }, undefined, execution);
+
+        expect((await hive.log()).trim().split("\n")).toEqual([
+          "spawn r-1 --agent codex --idempotency-key t:d1:spawn --json",
+          "send r-1 go --sender-kind automation --idempotency-key t:d1:seed --json",
+          "send r-1 more --sender-kind automation --idempotency-key t:d1:send --json",
+          "stop r-1 --idempotency-key t:d1:stop --json",
+          "send r-1 again --sender-kind automation --idempotency-key t:d1:send --json",
+        ]);
+        const envs = (await readFile(envLog, "utf8")).trim().split("\n").map((line) => line.trim());
+        expect(envs).toEqual(Array(5).fill("HIVE_V2_DATA_DIR=/tmp/hive-data"));
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
         hive.restore();
       }
     });

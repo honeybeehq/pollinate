@@ -14,7 +14,7 @@ export type ExecResult = {
 export const CHILD_OUTPUT_TAIL_BYTES = 1024 * 1024;
 export const ERROR_STDERR_TAIL_BYTES = 2 * 1024;
 
-export type ExecOptions = { cwd?: string; timeoutMs?: number; input?: string; execution?: ExecutionProfile };
+export type ExecOptions = { cwd?: string; timeoutMs?: number; input?: string; execution?: ExecutionProfile; unsetEnv?: readonly string[] };
 
 export function execShell(command: string, options: ExecOptions = {}): Promise<ExecResult> {
   const child = options.execution
@@ -39,7 +39,7 @@ export function execShell(command: string, options: ExecOptions = {}): Promise<E
 export function execArgv(file: string, args: string[], options: ExecOptions = {}): Promise<ExecResult> {
   const child = spawn(file, args, {
     cwd: options.cwd,
-    env: options.execution ? executionEnv(options.execution) : undefined,
+    env: childEnv(options),
     stdio: ["pipe", "pipe", "pipe"],
   });
   return collectChild(child, options);
@@ -118,6 +118,14 @@ export function stderrTail(result: ExecResult, limit = ERROR_STDERR_TAIL_BYTES):
 
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function childEnv(options: ExecOptions): NodeJS.ProcessEnv | undefined {
+  const base = options.execution ? executionEnv(options.execution) : undefined;
+  if (!options.unsetEnv?.length) return base;
+  const env = { ...(base ?? process.env) };
+  for (const name of options.unsetEnv) delete env[name];
+  return env;
 }
 
 function executionEnv(profile: ExecutionProfile): NodeJS.ProcessEnv {
