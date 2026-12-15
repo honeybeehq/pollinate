@@ -94,9 +94,13 @@ describe("hem: secret refs", () => {
   test("http actions never persist a resolved secret from errors or echoed bodies", async () => {
     await withFakeHem(async (root) => {
       await withTempStore(async (store) => {
+        let rotating = false;
+        let previous = "";
         const server = createServer((request, response) => {
-          response.writeHead(500);
-          response.end(`you sent ${request.headers.authorization}`);
+          const auth = request.headers.authorization ?? "";
+          response.writeHead(rotating && auth === FAKE_VALUE ? 401 : 500);
+          response.end(`you sent ${auth}, before that ${previous}`);
+          previous = auth;
         });
         await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
         try {
@@ -107,6 +111,14 @@ describe("hem: secret refs", () => {
             .then(() => "resolved", (error: Error) => error.message);
           expect(echoed).toContain("you sent <redacted>");
           expect(echoed).not.toContain(FAKE_VALUE);
+          await writeFile(join(root, "hem-value"), ROTATED_VALUE);
+          rotating = true;
+          const rotated = await executor
+            .executeAction({ kind: "http", method: "POST", url, headers: { authorization: `{{secret:hem:project/apiary-connectors/linear#api_key}}` } })
+            .then(() => "resolved", (error: Error) => error.message);
+          expect(rotated).toContain("you sent <redacted>, before that <redacted>");
+          expect(rotated).not.toContain(FAKE_VALUE);
+          expect(rotated).not.toContain(ROTATED_VALUE);
           await writeFile(join(root, "hem-value"), `${FAKE_VALUE}\r\nx-injected: 1`);
           invalidateSecret("hem:project/apiary-connectors/linear#api_key");
           const injected = await executor

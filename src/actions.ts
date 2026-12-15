@@ -418,6 +418,7 @@ export class ActionExecutor {
       try {
         let response: Response;
         let body: HttpBodyHead;
+        const secretValues: string[] = [];
         const send = async () => {
           let resolved: ResolvedHeaders;
           try {
@@ -426,12 +427,13 @@ export class ActionExecutor {
             if (error instanceof SecretError) throw new ActionFailure(error.message, ["secret"]);
             throw error;
           }
+          secretValues.push(...resolved.secretValues);
           try {
             const sent = await fetch(action.url, { method: action.method, headers: resolved.headers, body: action.body, signal: controller.signal });
             const head = await readHttpBodyHead(sent, HTTP_BODY_KEEP_BYTES);
-            return { response: sent, body: { ...head, text: redactSecretValues(head.text, resolved.secretValues) }, hemRefs: resolved.hemRefs };
+            return { response: sent, body: { ...head, text: redactSecretValues(head.text, secretValues) }, hemRefs: resolved.hemRefs };
           } catch (error) {
-            const message = redactSecretValues(error instanceof Error ? error.message : String(error), resolved.secretValues);
+            const message = redactSecretValues(error instanceof Error ? error.message : String(error), secretValues);
             throw new ActionFailure(message, [controller.signal.aborted ? "timeout" : "transport"]);
           }
         };
