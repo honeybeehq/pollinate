@@ -897,7 +897,7 @@ async function cmdGithubInstallPrRouter(store: PollinateStore, args: ParsedArgs)
   const result = await installGithubWebhook({
     repo: requiredFlag(args, "repo", "GitHub PR router install requires --repo owner/repo"),
     url,
-    secret: dryRun || !secretRaw ? secretRaw : resolveSecret(secretRaw),
+    secret: dryRun || !secretRaw ? secretRaw : await resolveSecret(secretRaw),
     events: flagValues(args, "event"),
     dryRun,
     timeoutMs: parseDuration(stringFlag(args, "timeout"), 60_000),
@@ -943,7 +943,7 @@ async function cmdGithubCreatePrRouter(store: PollinateStore, args: ParsedArgs):
     install = await installGithubWebhook({
       repo,
       url,
-      secret: dryRun || !secretRaw ? secretRaw : resolveSecret(secretRaw),
+      secret: dryRun || !secretRaw ? secretRaw : await resolveSecret(secretRaw),
       events: flagValues(args, "event"),
       dryRun,
       timeoutMs: parseDuration(stringFlag(args, "timeout"), 60_000),

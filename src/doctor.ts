@@ -25,6 +25,9 @@ import { DEFAULT_BINDING_RETENTION } from "./router-gc.js";
 import { execArgv } from "./process.js";
 import { readBuildCommit, type BuildCommit } from "./build-info.js";
 import { parseDuration } from "./time.js";
+import { HEM_TOKEN_ENV } from "./secrets.js";
+
+const HINTS_PROBE_TIMEOUT_MS = 2_000;
 import { c, sym } from "./ui.js";
 import type { DaemonConfig, Job, RouterBinding, ScheduleState, Trigger, TriggerHealth } from "./types.js";
 
@@ -564,11 +567,43 @@ async function checkConfig(ctx: Context): Promise<void> {
   if (missing.length) add(ctx, "config", "path", "warning", `[execution.env].PATH entries that do not exist (${missing.length}): ${missing.join(", ")}`, { details: missing });
   else add(ctx, "config", "path", "ok", pathEntries.length ? "every [execution.env].PATH entry exists" : "[execution.env].PATH not set");
 
+  await checkHemRefs(ctx);
+  await checkHints(ctx);
+
   if (!ctx.daemon.running || !ctx.daemon.startedAt) return;
   const info = await stat(daemonConfigPath(ctx.store.root)).catch(() => null);
   if (info && info.mtimeMs > Date.parse(ctx.daemon.startedAt)) {
     add(ctx, "config", "changed", "warning", `pollinate.toml changed at ${info.mtime.toISOString()}, after the daemon started (${ctx.daemon.startedAt}); restart the daemon to apply it`);
   }
+}
+
+async function checkHemRefs(ctx: Context): Promise<void> {
+  const users = ctx.triggers.filter((trigger) => usesHemRef(trigger)).map((trigger) => trigger.id);
+  if (usesHemRef(ctx.config.hints ?? null)) users.push("[hints].bearer");
+  if (users.length === 0) return;
+  if (process.env[HEM_TOKEN_ENV]) add(ctx, "config", "hem-token", "ok", `${HEM_TOKEN_ENV} is set for ${users.length} hem: ref user(s)`);
+  else add(ctx, "config", "hem-token", "error", `hem: refs are used by ${users.join(", ")} but ${HEM_TOKEN_ENV} is not set; they will fail`, { details: users });
+}
+
+function usesHemRef(value: unknown): boolean {
+  if (typeof value === "string") return value.startsWith("hem:") || value.includes("{{secret:hem:");
+  if (Array.isArray(value)) return value.some(usesHemRef);
+  if (value && typeof value === "object") return Object.values(value).some(usesHemRef);
+  return false;
+}
+
+async function checkHints(ctx: Context): Promise<void> {
+  const hints = ctx.config.hints;
+  if (!hints) return;
+  const reachable = await fetch(hints.url, { method: "HEAD", signal: AbortSignal.timeout(HINTS_PROBE_TIMEOUT_MS) }).then(
+    async (response) => {
+      await response.body?.cancel().catch(() => undefined);
+      return true;
+    },
+    () => false,
+  );
+  if (reachable) add(ctx, "config", "hints", "ok", `[hints].url ${hints.url} answers`);
+  else add(ctx, "config", "hints", "warning", `[hints].url ${hints.url} is unreachable; job and emit hints will fail`);
 }
 
 async function applyFixes(store: PollinateStore, ctx: Context): Promise<DoctorFix[]> {

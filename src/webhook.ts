@@ -5,11 +5,12 @@ import { DeliveryManager, deliveryIdFor } from "./delivery.js";
 import { PollinateStore } from "./store.js";
 import { selectJsonPath } from "./jsonpath.js";
 import { nowIso } from "./time.js";
-import { resolveSecret } from "./secrets.js";
+import { SecretError, resolveSecret, resolveSecretFresh } from "./secrets.js";
 import { validRelaySignature } from "./satellite.js";
 import { expireTemporaryHook, isExpiredTemporaryHook, recordWebhookDelivery } from "./hooks.js";
 
-const PROVIDER_DELIVERY_HEADERS = ["x-github-delivery", "svix-id", "idempotency-key", "x-pollinate-delivery"];
+const PROVIDER_DELIVERY_HEADERS = ["x-github-delivery", "linear-delivery", "request-id", "svix-id", "idempotency-key", "x-pollinate-delivery"];
+const STRIPE_TOLERANCE_MS = 300_000;
 const MAX_REQUEST_BODY_BYTES = 5 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 const HEADERS_TIMEOUT_MS = 10_000;
@@ -126,7 +127,13 @@ export class WebhookServer {
         send(response, 403, { error: "webhook secret required" });
         return;
       }
-      if (!validSignature(trigger.source.webhook, raw, request.headers)) {
+      const verdict = await verifySignature(trigger.source.webhook, raw, request.headers);
+      if (verdict === "secret-unavailable") {
+        await this.ledgerRejection(trigger.id, path, "secret-unavailable", request);
+        send(response, 503, { error: "webhook secret unavailable" });
+        return;
+      }
+      if (verdict !== "valid") {
         await this.ledgerRejection(trigger.id, path, "invalid-signature", request);
         send(response, 403, { error: "invalid signature" });
         return;
@@ -138,7 +145,7 @@ export class WebhookServer {
         send(response, 400, { error: "invalid json" });
         return;
       }
-      const providerId = providerDeliveryId(trigger.source.webhook, request.headers);
+      const providerId = providerDeliveryId(trigger.source.webhook, request.headers) ?? bodyDeliveryId(trigger.source.webhook, payload);
       const deliveryId = deliveryIdFor(trigger.id, `wh:${providerId ?? randomUUID()}`);
       const duplicate = async () => {
         send(response, 202, { accepted: true, duplicate: true, trigger_id: trigger.id, delivery_id: deliveryId });
@@ -252,14 +259,58 @@ export function applyWebhookTransform(spec: WebhookSpec, payload: JsonValue): Js
   return out;
 }
 
-export function validSignature(spec: WebhookSpec, raw: Buffer, headers: IncomingMessage["headers"]): boolean {
-  if (!spec.secret) return true;
-  const secret = resolveSecret(spec.secret);
+type SignatureVerdict = "valid" | "invalid" | "secret-unavailable";
+
+export async function verifySignature(spec: WebhookSpec, raw: Buffer, headers: IncomingMessage["headers"], nowMs = Date.now()): Promise<SignatureVerdict> {
+  if (!spec.secret) return "valid";
+  let secret: string;
+  try {
+    secret = await resolveSecret(spec.secret);
+  } catch (error) {
+    if (error instanceof SecretError) return "secret-unavailable";
+    throw error;
+  }
+  if (signatureMatches(secret, raw, headers, nowMs)) return "valid";
+  const fresh = await resolveSecretFresh(spec.secret);
+  return fresh !== null && fresh !== secret && signatureMatches(fresh, raw, headers, nowMs) ? "valid" : "invalid";
+}
+
+export async function validSignature(spec: WebhookSpec, raw: Buffer, headers: IncomingMessage["headers"], nowMs = Date.now()): Promise<boolean> {
+  return (await verifySignature(spec, raw, headers, nowMs)) === "valid";
+}
+
+export function signatureMatches(secret: string, raw: Buffer, headers: IncomingMessage["headers"], nowMs = Date.now()): boolean {
+  const stripeSignature = headerValue(headers["stripe-signature"]);
+  if (stripeSignature) return validStripeSignature(secret, raw, stripeSignature, nowMs);
   const vercelSignature = headerValue(headers["x-vercel-signature"]);
   if (vercelSignature) return validHexHmacSignature("sha1", secret, raw, vercelSignature);
-  const signature = headerValue(headers["x-pollinate-signature"] ?? headers["x-hub-signature-256"] ?? headers["x-signature"]);
+  const signature = headerValue(
+    headers["x-pollinate-signature"] ?? headers["x-hub-signature-256"] ?? headers["x-signature"] ?? headers["linear-signature"] ?? headers["sentry-hook-signature"],
+  );
   if (!signature) return false;
   return validHexHmacSignature("sha256", secret, raw, signature);
+}
+
+function validStripeSignature(secret: string, raw: Buffer, header: string, nowMs: number): boolean {
+  let timestamp: string | undefined;
+  const signatures: string[] = [];
+  for (const part of header.split(",")) {
+    const separator = part.indexOf("=");
+    if (separator < 1) continue;
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+    if (key === "t") timestamp = value;
+    if (key === "v1") signatures.push(value);
+  }
+  if (!timestamp || !/^\d{1,12}$/.test(timestamp) || signatures.length === 0) return false;
+  if (Math.abs(nowMs - Number(timestamp) * 1000) > STRIPE_TOLERANCE_MS) return false;
+  const expected = createHmac("sha256", secret).update(`${timestamp}.`).update(raw).digest();
+  let matched = false;
+  for (const signature of signatures) {
+    const received = Buffer.from(signature, "hex");
+    if (received.length === expected.length && timingSafeEqual(received, expected)) matched = true;
+  }
+  return matched;
 }
 
 function validHexHmacSignature(algorithm: "sha1" | "sha256", secret: string, raw: Buffer, signature: string): boolean {
@@ -277,6 +328,12 @@ function providerDeliveryId(spec: WebhookSpec, headers: IncomingMessage["headers
     if (value) return value;
   }
   return undefined;
+}
+
+function bodyDeliveryId(spec: WebhookSpec, payload: JsonValue): string | undefined {
+  if (!spec.deliveryIdPath) return undefined;
+  const selected = selectJsonPath(spec.deliveryIdPath, payload);
+  return typeof selected === "string" && selected.trim() ? selected.trim() : undefined;
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {

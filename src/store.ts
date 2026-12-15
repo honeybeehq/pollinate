@@ -10,6 +10,7 @@ import {
   jobsDir,
   ledgerPath,
   readJsonOr,
+  readLedgerGeneration,
   readTextOrNull,
   routerBindingsDir,
   stateDir,
@@ -107,6 +108,7 @@ export class PollinateStore {
   private readonly triggerFileCache = new Map<string, CachedTriggerFile>();
   private reportedInvalidSignature?: string;
   onJobAllocated?: (triggerId: string) => void;
+  onJobTerminal?: (job: Job, cursor: string) => void;
 
   constructor(root = storeRoot()) {
     this.root = root;
@@ -574,6 +576,7 @@ export class PollinateStore {
       if (options.onlyFrom && !options.onlyFrom.includes(fresh.status)) return fresh;
       const updated = { ...fresh, ...patch };
       await this.saveJob(updated);
+      if (!isTerminalJobStatus(fresh.status) && isTerminalJobStatus(updated.status)) await this.notifyJobTerminal(updated);
       return updated;
     });
   }
@@ -636,6 +639,7 @@ export class PollinateStore {
         error: cancellationMessage(fresh.status, options.reason),
       };
       await this.saveJob(updated);
+      await this.notifyJobTerminal(updated);
       await this.appendLedger({ event: "pollinate.job.cancelled", job_id: fresh.id, trigger_id: fresh.triggerId, ...(options.reason ? { reason: options.reason } : {}) });
       return updated;
     });
@@ -757,6 +761,22 @@ export class PollinateStore {
       throw error;
     });
     return new Set(entries.filter((entry) => entry.endsWith(".toml")).map((entry) => entry.slice(0, -".toml".length)));
+  }
+
+  async ledgerCursor(): Promise<string> {
+    const generation = await readLedgerGeneration(this.root);
+    const size = await stat(ledgerPath(this.root)).then(
+      (info) => info.size,
+      () => 0,
+    );
+    return `${generation}-${size}`;
+  }
+
+  private async notifyJobTerminal(job: Job): Promise<void> {
+    const listener = this.onJobTerminal;
+    if (!listener) return;
+    const cursor = await this.ledgerCursor().catch(() => undefined);
+    if (cursor !== undefined) listener(job, cursor);
   }
 
   async appendLedger(event: LedgerEvent): Promise<void> {

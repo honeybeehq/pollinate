@@ -99,7 +99,17 @@ export function parseDaemonConfigToml(text: string | null): DaemonConfig {
     retention: normalizeRetention(retention),
     router: normalizeDaemonRouter(router),
     honeybee: normalizeHoneybeeConfig(honeybee),
+    ...normalizeHints(asOptionalRecord(doc.hints)),
   };
+}
+
+function normalizeHints(raw: AnyRecord | undefined): Pick<DaemonConfig, "hints"> {
+  if (!raw) return {};
+  const url = requiredString(raw.url, "hints.url");
+  const protocol = new URL(url).protocol;
+  if (protocol !== "http:" && protocol !== "https:") throw new Error(`hints.url must be http or https (got "${protocol}")`);
+  const bearer = optionalString(raw.bearer);
+  return { hints: { url, ...(bearer ? { bearer } : {}) } };
 }
 
 function normalizeHoneybeeConfig(raw: AnyRecord): DaemonConfig["honeybee"] {
@@ -265,10 +275,14 @@ function normalizePoll(raw: AnyRecord): PollSpec {
   const emit = stringOr(raw.emit, "per-item");
   if (emit !== "per-item" && emit !== "per-poll") throw new Error(`Unsupported poll emit mode: ${emit}`);
   const baseline = booleanOr(raw.baseline, false);
+  const items = optionalString(raw.items);
+  const itemIdPath = optionalString(raw.itemIdPath ?? raw.item_id_path);
   return {
     interval,
     emit,
     ...(baseline ? { baseline } : {}),
+    ...(items ? { items } : {}),
+    ...(itemIdPath ? { itemIdPath } : {}),
     fetch: normalizePollFetch(asRecord(raw.fetch, "trigger.source.poll.fetch")),
     cursor: normalizePollCursor(asRecord(raw.cursor, "trigger.source.poll.cursor")),
   };
@@ -283,6 +297,7 @@ function normalizePollFetch(raw: AnyRecord): PollFetch {
       method: stringOr(raw.method, "GET"),
       url: requiredString(raw.url, "fetch.url"),
       headers: stringRecord(asOptionalRecord(raw.headers)),
+      ...(optionalString(raw.body) !== undefined ? { body: optionalString(raw.body) } : {}),
     };
   }
   if (kind === "file") return { kind, path: requiredString(raw.path, "fetch.path") };
@@ -303,6 +318,7 @@ function normalizeWebhook(raw: AnyRecord): WebhookSpec {
     secret: optionalString(raw.secret),
     transform: stringRecord(asOptionalRecord(raw.transform)),
     deliveryIdHeader: optionalString(raw.deliveryIdHeader ?? raw.delivery_id_header)?.toLowerCase(),
+    deliveryIdPath: optionalString(raw.deliveryIdPath ?? raw.delivery_id_path),
   };
 }
 

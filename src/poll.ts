@@ -5,7 +5,8 @@ import { DeliveryManager, deliveryIdFor } from "./delivery.js";
 import type { HealthRecorder } from "./health.js";
 import { PollinateStore } from "./store.js";
 import { execShell, stderrTail } from "./process.js";
-import { selectJsonPathArray } from "./jsonpath.js";
+import { selectJsonPath, selectJsonPathArray } from "./jsonpath.js";
+import { invalidateSecret, resolveSecretHeaders } from "./secrets.js";
 import { nowIso, parseDuration, stableStringify } from "./time.js";
 
 export const POLL_BACKOFF_AFTER_ERRORS = 2;
@@ -130,17 +131,21 @@ export class PollEngine {
       new_count: delta.items.length,
       at: nowIso(),
     });
+    const deliveries: Array<{ payload: JsonValue; deliveryPart: string }> =
+      delta.items.length === 0
+        ? []
+        : spec.emit === "per-item"
+          ? delta.items.map((item, index) => ({ payload: item, deliveryPart: `poll:${delta.keys[index]}` }))
+          : [{ payload: delta.items as JsonValue, deliveryPart: `poll:batch:${digest(delta.keys.join("\n"))}` }];
+    const admitted: Activation[] = [];
+    for (const { payload, deliveryPart } of deliveries) {
+      const activation = await this.admit(trigger, payload, deliveryPart);
+      if (activation) admitted.push(activation);
+    }
     this.cursors[trigger.id] = delta.cursors[trigger.id];
     await this.writeCursors();
+    for (const activation of admitted) await this.delivery.handle(trigger, activation, { admitted: true });
     if (delta.items.length > 0) {
-      const checkedAt = nowIso();
-      if (spec.emit === "per-item") {
-        for (const [index, item] of delta.items.entries()) {
-          await this.dispatch(trigger, item, `poll:${checkedAt}:${index}`);
-        }
-      } else {
-        await this.dispatch(trigger, delta.items as JsonValue, `poll:${checkedAt}:0`);
-      }
       await this.store.appendLedger({ event: "pollinate.poll.detected", trigger_id: trigger.id, item_count: delta.items.length, at: nowIso() });
     }
     return { baselined: false, itemCount: delta.itemCount, newCount: delta.items.length };
@@ -205,15 +210,18 @@ export class PollEngine {
     await write;
   }
 
-  private async dispatch(trigger: Trigger, payload: JsonValue, deliveryPart: string): Promise<void> {
+  private async admit(trigger: Trigger, payload: JsonValue, deliveryPart: string): Promise<Activation | null> {
+    const deliveryId = deliveryIdFor(trigger.id, deliveryPart);
     const activation: Activation = {
       triggerId: trigger.id,
       source: "poll",
       payload,
       receivedAt: nowIso(),
-      metadata: { deliveryId: deliveryIdFor(trigger.id, deliveryPart) },
+      metadata: { deliveryId, stableDeliveryId: true },
     };
-    await this.delivery.handle(trigger, activation);
+    const admitted = await this.delivery.admit(trigger, activation);
+    if (!admitted) await this.store.appendLedger({ event: "pollinate.delivery.duplicate", trigger_id: trigger.id, delivery_id: deliveryId, source: "poll" });
+    return admitted;
   }
 
   private pollTriggers(): Trigger[] {
@@ -237,9 +245,18 @@ export async function fetchPoll(spec: PollSpec, cwd?: string, execution?: Execut
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref();
+  const request = spec.fetch;
+  const send = async () => {
+    const { headers, hemRefs } = await resolveSecretHeaders(request.headers);
+    const response = await fetch(request.url, { method: request.method ?? "GET", headers, body: request.body, signal: controller.signal });
+    return { response, text: await response.text(), hemRefs };
+  };
   try {
-    const response = await fetch(spec.fetch.url, { method: spec.fetch.method ?? "GET", headers: spec.fetch.headers, signal: controller.signal });
-    const text = await response.text();
+    let { response, text, hemRefs } = await send();
+    if ((response.status === 401 || response.status === 403) && hemRefs.length > 0) {
+      for (const ref of hemRefs) invalidateSecret(ref);
+      ({ response, text } = await send());
+    }
     if (!response.ok) throw new Error(`poll HTTP ${response.status}: ${text.slice(0, 200)}`);
     return text;
   } catch (error) {
@@ -259,7 +276,7 @@ export function detectDelta(
   triggerId: string,
   fetched: string,
   cursors: CursorState,
-): { items: JsonValue[]; cursors: CursorState; itemCount: number } {
+): { items: JsonValue[]; keys: string[]; cursors: CursorState; itemCount: number } {
   const next = { ...cursors };
   const key = triggerId;
   if (spec.cursor.strategy === "append-offset") {
@@ -267,13 +284,14 @@ export function detectDelta(
     const current = fetched.length;
     const itemCount = parseLines(fetched).length;
     next[key] = current;
-    if (current <= previous) return { items: [], cursors: next, itemCount };
-    const delta = fetched.slice(previous);
-    return { items: parseLines(delta), cursors: next, itemCount };
+    if (current <= previous) return { items: [], keys: [], cursors: next, itemCount };
+    const lines = parseLinesWithOffsets(fetched.slice(previous), previous);
+    const items = lines.map((line) => line.item);
+    return { items, keys: lines.map((line) => itemKey(spec, line.item, `off:${line.offset}`)), cursors: next, itemCount };
   }
   if (spec.cursor.strategy === "hash") {
     const previous = new Set(Array.isArray(cursors[key]) ? (cursors[key] as JsonValue[]).map(String) : []);
-    const items = parsePollItems(fetched);
+    const items = selectPollItems(spec, fetched) ?? parsePollItems(fetched);
     const newItems: JsonValue[] = [];
     const hashes: string[] = [];
     for (const item of items) {
@@ -282,18 +300,70 @@ export function detectDelta(
       if (!previous.has(hash)) newItems.push(item);
     }
     next[key] = hashes;
-    return { items: newItems, cursors: next, itemCount: items.length };
+    return { items: newItems, keys: newItems.map((item) => itemKey(spec, item)), cursors: next, itemCount: items.length };
+  }
+  const previous = new Set(Array.isArray(cursors[key]) ? (cursors[key] as JsonValue[]).map(String) : []);
+  const selectedItems = selectPollItems(spec, fetched);
+  if (selectedItems) {
+    const idPath = spec.cursor.jsonpath;
+    const entries = selectedItems.map((item) => ({ item, id: cursorId(selectJsonPath(idPath, item)) }));
+    next[key] = entries.flatMap((entry) => (entry.id === undefined ? [] : [entry.id]));
+    const fresh = entries.filter((entry) => entry.id !== undefined && !previous.has(entry.id));
+    return {
+      items: fresh.map((entry) => entry.item),
+      keys: fresh.map((entry) => itemKey(spec, entry.item, `id:${entry.id}`)),
+      cursors: next,
+      itemCount: selectedItems.length,
+    };
   }
   const json = JSON.parse(fetched || "null");
   const selected = selectJsonPathArray(spec.cursor.jsonpath, json);
-  const previous = new Set(Array.isArray(cursors[key]) ? (cursors[key] as JsonValue[]).map(String) : []);
   const ids = selected.map((item) => String(item));
   next[key] = ids;
+  const items = selected.filter((item) => !previous.has(String(item))).map(toJsonValue);
   return {
-    items: selected.filter((item) => !previous.has(String(item))).map(toJsonValue),
+    items,
+    keys: items.map((item) => itemKey(spec, item, `id:${String(item)}`)),
     cursors: next,
     itemCount: selected.length,
   };
+}
+
+function selectPollItems(spec: PollSpec, fetched: string): JsonValue[] | null {
+  if (!spec.items) return null;
+  return selectJsonPathArray(spec.items, JSON.parse(fetched || "null")).map(toJsonValue);
+}
+
+function cursorId(value: unknown): string | undefined {
+  if (typeof value === "string" && value !== "") return value;
+  if (typeof value === "number") return String(value);
+  return undefined;
+}
+
+function itemKey(spec: PollSpec, item: JsonValue, strategyKey?: string): string {
+  if (spec.itemIdPath) {
+    const id = selectJsonPath(spec.itemIdPath, item);
+    const stable = cursorId(id);
+    if (stable !== undefined) return `id:${stable}`;
+  }
+  return strategyKey ?? `h:${digest(stableStringify(item))}`;
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 32);
+}
+
+function parseLinesWithOffsets(text: string, base: number): Array<{ item: JsonValue; offset: number }> {
+  const out: Array<{ item: JsonValue; offset: number }> = [];
+  let start = 0;
+  while (start < text.length) {
+    const newline = text.indexOf("\n", start);
+    const end = newline === -1 ? text.length : newline;
+    const line = text.slice(start, end).replace(/\r$/, "");
+    if (line.trim() !== "") out.push({ item: parseLine(line), offset: base + start });
+    start = end + 1;
+  }
+  return out;
 }
 
 function parsePollItems(text: string): JsonValue[] {
@@ -312,13 +382,15 @@ function parseLines(text: string): JsonValue[] {
   return text
     .split(/\r?\n/)
     .filter((line) => line.trim() !== "")
-    .map((line) => {
-      try {
-        return toJsonValue(JSON.parse(line));
-      } catch {
-        return line;
-      }
-    });
+    .map(parseLine);
+}
+
+function parseLine(line: string): JsonValue {
+  try {
+    return toJsonValue(JSON.parse(line));
+  } catch {
+    return line;
+  }
 }
 
 function toJsonValue(value: unknown): JsonValue {

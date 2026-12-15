@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
-import { resolveSecret } from "./secrets.js";
+import { resolveEnvSecret } from "./secrets.js";
 
 export const RELAY_SIGNATURE_HEADER = "x-pollinate-relay-signature";
 export const RELAY_TIMESTAMP_HEADER = "x-pollinate-relay-timestamp";
@@ -107,7 +107,7 @@ export function relaySignatureHeaders(secret: string, path: string, raw: Buffer,
 }
 
 export function relaySignature(secret: string, path: string, raw: Buffer, timestamp: string): string {
-  const hmac = createHmac("sha256", resolveSecret(secret));
+  const hmac = createHmac("sha256", resolveEnvSecret(secret));
   hmac.update(timestamp);
   hmac.update(".");
   hmac.update(normalizeRelayPath(path));

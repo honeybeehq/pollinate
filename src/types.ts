@@ -13,7 +13,7 @@ export type MissedFirePolicy = "skip" | "fire-once" | "fire-all";
 
 export type PollFetch =
   | { kind: "command"; command: string; cwd?: string }
-  | { kind: "http"; method?: string; url: string; headers?: Record<string, string> }
+  | { kind: "http"; method?: string; url: string; headers?: Record<string, string>; body?: string }
   | { kind: "file"; path: string };
 
 export type PollCursor =
@@ -27,6 +27,8 @@ export type PollSpec = {
   cursor: PollCursor;
   emit: "per-item" | "per-poll";
   baseline?: boolean;
+  items?: string;
+  itemIdPath?: string;
 };
 
 export type WebhookSpec = {
@@ -34,6 +36,7 @@ export type WebhookSpec = {
   secret?: string;
   transform?: Record<string, string>;
   deliveryIdHeader?: string;
+  deliveryIdPath?: string;
 };
 
 export type Source =
@@ -346,6 +349,12 @@ export type DaemonConfig = {
   retention: RetentionConfig;
   router: { bindingRetention: string };
   honeybee: HoneybeeConfig;
+  hints?: HintsConfig;
+};
+
+export type HintsConfig = {
+  url: string;
+  bearer?: string;
 };
 
 export type HoneybeeConfig = {

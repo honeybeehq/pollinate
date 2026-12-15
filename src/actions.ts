@@ -17,6 +17,8 @@ import { nowIso, parseDuration } from "./time.js";
 import { executeRouter } from "./router.js";
 import { activationDeliveryIds, admitDelivery, deliveryIdFor, withDeliveryId } from "./delivery.js";
 import type { HealthRecorder } from "./health.js";
+import type { EmitNotice } from "./hints.js";
+import { SecretError, invalidateSecret, resolveSecretHeaders, type ResolvedHeaders } from "./secrets.js";
 
 export type ActionExecutorOptions = {
   contextTimeoutMs: number;
@@ -92,6 +94,7 @@ type AttemptFailure = {
 
 export class ActionExecutor {
   health?: HealthRecorder;
+  onEmit?: (notice: EmitNotice) => void;
 
   constructor(
     private readonly store: PollinateStore,
@@ -415,17 +418,27 @@ export class ActionExecutor {
       try {
         let response: Response;
         let body: HttpBodyHead;
-        try {
-          response = await fetch(action.url, {
-            method: action.method,
-            headers: withDeliveryHeaders(action.headers, executionContext),
-            body: action.body,
-            signal: controller.signal,
-          });
-          body = await readHttpBodyHead(response, HTTP_BODY_KEEP_BYTES);
-        } catch (error) {
-          throw new ActionFailure(error instanceof Error ? error.message : String(error), [controller.signal.aborted ? "timeout" : "transport"]);
+        const send = async () => {
+          let resolved: ResolvedHeaders;
+          try {
+            resolved = await resolveSecretHeaders(withDeliveryHeaders(action.headers, executionContext));
+          } catch (error) {
+            if (error instanceof SecretError) throw new ActionFailure(error.message, ["secret"]);
+            throw error;
+          }
+          try {
+            const sent = await fetch(action.url, { method: action.method, headers: resolved.headers, body: action.body, signal: controller.signal });
+            return { response: sent, body: await readHttpBodyHead(sent, HTTP_BODY_KEEP_BYTES), hemRefs: resolved.hemRefs };
+          } catch (error) {
+            throw new ActionFailure(error instanceof Error ? error.message : String(error), [controller.signal.aborted ? "timeout" : "transport"]);
+          }
+        };
+        let sent = await send();
+        if ((sent.response.status === 401 || sent.response.status === 403) && sent.hemRefs.length > 0) {
+          for (const ref of sent.hemRefs) invalidateSecret(ref);
+          sent = await send();
         }
+        ({ response, body } = sent);
         if (!response.ok) {
           throw new ActionFailure(
             `HTTP ${response.status}: ${body.text.slice(0, 500)}`,
@@ -450,7 +463,9 @@ export class ActionExecutor {
           payload = action.payload;
         }
       }
+      const cursor = this.onEmit ? await this.store.ledgerCursor() : undefined;
       await this.store.appendLedger({ event: "pollinate.emit", subject: action.subject, payload });
+      if (cursor !== undefined) this.onEmit?.({ jobId: executionContext?.jobId, triggerId: executionContext?.triggerId, subject: action.subject, payload, cursor });
       return { subject: action.subject, payload };
     }
     const neverAction: never = action;

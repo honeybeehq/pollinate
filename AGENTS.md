@@ -213,16 +213,23 @@ missedFirePolicy = "skip" | "fire-once" | "fire-all"
 interval = "30s"
 emit = "per-item" | "per-poll"
 baseline = false             # true: the first check (no cursor yet) records the cursor and emits nothing
+items = "$.data[*]"          # optional JSONPath selecting the item array from the fetched JSON (Stripe `$.data[*]`, Linear `$.data.issues.nodes[*]`)
+itemIdPath = "$.id"          # optional (item_id_path); JSONPath into each item, first choice for its stable delivery id
 [trigger.source.poll.fetch]
-kind = "command" | "http" | "file"   # command=…, url=…/method=…/headers, path=…
+kind = "command" | "http" | "file"   # command=…, url=…/method=…/headers/body, path=…
+body = '{"query":"…"}'       # http only, optional request body (e.g. a GraphQL POST)
+[trigger.source.poll.fetch.headers]  # http only; values may be secret refs (see Secret refs)
+authorization = "Bearer {{secret:hem:project/apiary-connectors/linear#api_key}}"
 [trigger.source.poll.cursor]
-strategy = "hash" | "append-offset" | "jsonpath"  # jsonpath = "$.items[*].id"
+strategy = "hash" | "append-offset" | "jsonpath"
+jsonpath = "$.items[*].id"   # without `items`: selects ids from the whole document; with `items`: evaluated per item (`$.id`)
 
 # kind = "webhook":
 [trigger.source.webhook]
 path = "github/myrepo/pr"    # served at /hook/<path>
-secret = "env:HOOK_SECRET"   # literal or env:NAME; HMAC sha256 (sha1 for vercel)
+secret = "env:HOOK_SECRET"   # literal, env:NAME or hem:<path>#<field>; see Webhooks for signature headers
 deliveryIdHeader = "x-event-id"  # optional; provider header carrying a stable delivery id
+deliveryIdPath = "$.id"      # optional (delivery_id_path); JSONPath into the body, used when no header id is present (Stripe)
 [trigger.source.webhook.transform]   # optional jsonpath remap of the payload
 title = "$.pull_request.title"
 
@@ -649,6 +656,8 @@ compares the daemon's start commit with its build on disk.
 | config | `[execution.env].PATH` entries that do not exist | warning |
 | config | `pollinate.toml` modified after the running daemon started | warning |
 | config | `pollinate.toml` does not parse | error |
+| config | `hem:` refs in use but `VALHALL_HEM_TOKEN` is not set | error |
+| config | `[hints] url` does not answer a HEAD within 2 s | warning |
 
 `--fix` does only three things, then checks again and reports what is left:
 
@@ -739,8 +748,18 @@ pass and the daemon reloaded every second.
 
 - Local endpoint: `POST /hook/<path>` on `127.0.0.1:3978` (configurable via
   `[webhook]` in `pollinate.toml`; `publicUrl` powers printed URLs).
-- Signatures: `x-hub-signature-256` / `x-pollinate-signature` / `x-signature`
-  (HMAC-SHA256 hex), or `x-vercel-signature` (SHA1). No secret ⇒ any POST fires.
+- Signatures: `x-hub-signature-256` / `x-pollinate-signature` / `x-signature` /
+  `linear-signature` / `sentry-hook-signature` (HMAC-SHA256 hex over the raw
+  body), `x-vercel-signature` (SHA1), or Stripe `stripe-signature`
+  (`t=…,v1=…`, HMAC-SHA256 over `<t>.<raw body>`, rejected when `t` is more
+  than 300 s in the past or future, any `v1` may match). All compares are
+  constant time. A trigger with a secret rejects a request that carries none
+  of these headers. No secret ⇒ any POST fires.
+- A `hem:` webhook secret that fails to match is re-read from Hem once before
+  rejecting (at most once a minute per ref), so a rotated secret is picked up
+  without letting unsigned callers make the daemon run `hem` per request. A
+  secret that cannot be resolved answers 503 and ledgers reason
+  `secret-unavailable`.
 - Rejected signatures ledger `pollinate.webhook.rejected` with a `reason`.
 - Redeliveries: a repeated provider delivery id per trigger (see Delivery
   identity) is accepted with `{duplicate: true}` but not dispatched (ledger
@@ -758,8 +777,12 @@ bind = "127.0.0.1"
 port = 3978
 publicUrl = "https://hooks.example.com"
 [webhook.relay]
-secret = "env:RELAY_SECRET"
+secret = "env:RELAY_SECRET"   # literal or env:NAME (hem: refs are not supported here)
 maxAgeSeconds = 300
+
+[hints]                      # optional; see Hints
+url = "http://127.0.0.1:8080/pollinate/hints"
+bearer = "hem:project/apiary/pollinate-hints#bearer"   # optional; literal, env:NAME or hem:<path>#<field>
 
 [defaults]
 contextTimeout = "5s"
@@ -800,6 +823,52 @@ ledgerMaxMb = 64             # ledger.jsonl is rotated to ledger.jsonl.1 past th
 [router]
 bindingRetention = "7d"      # closed binding files older than this are deleted by the binding GC
 ```
+
+## Secret refs
+
+A secret value in config can be a literal, `env:NAME`, or
+`hem:<path>#<field>` (Kit's syntax, e.g.
+`hem:project/apiary-connectors/linear#api_key`). Refs are accepted by webhook
+`secret`, `[hints] bearer`, and header values of poll `http` fetches and
+`http` actions. A header value is resolved when it is exactly a ref or
+contains `{{secret:<ref>}}` (header values only, never bodies, templates or
+commands). Resolution happens at send time; job files keep the ref (and
+header values are redacted anyway).
+
+- `hem:` refs run `hem get <path> <field>` (argv, no shell, 5 s timeout) with
+  the token from the inherited `VALHALL_HEM_TOKEN` only. Without it the ref
+  is refused (`hem: VALHALL_HEM_TOKEN is not set`) rather than letting `hem`
+  fall back to the operator token.
+- Values are cached in memory for 5 minutes, failures for 30 s. A pending
+  Hem approval is a final error (`hem_approval_pending`); Pollinate never
+  passes `--approval-receipt`.
+- A value starting `hem-tombstone:` (a revoked connector credential) fails
+  closed (`hem_tombstoned`): no request is sent, no HMAC is accepted.
+- When an `http` action or poll that used a `hem:` header gets 401/403, the
+  refs are invalidated and the request is retried once inside the same
+  attempt (it does not count toward `[trigger.retry]`).
+- Errors name the ref, never the value. Secret values never reach logs, the
+  ledger, job files or API answers.
+
+## Hints
+
+With `[hints] url` set, the daemon (never the CLI) POSTs a small JSON
+notification, `Authorization: Bearer <bearer>` when set, 3 s timeout, no
+retries:
+
+- `{"kind":"job","jobId","triggerId","status","deliveryId","cursor"}` when a
+  job goes from non-terminal to terminal (`completed`, `errored`,
+  `timed-out`, `cancelled`);
+- `{"kind":"emit","jobId","triggerId","subject","payload","cursor"}` for each
+  `emit` action; a payload over 16 KB is omitted with `"truncated": true`.
+
+Hints are a doorbell over the durable stream, not the record: `cursor` is the
+ledger position just before the event, so a receiver that missed hints
+catches up with `GET /v1/events?after=<cursor>`, and should re-read the job
+before acting. Long-lived local consumers should use `/v1/events` instead.
+At most 8 hints are in flight; beyond that a hint is dropped
+(`pollinate.hint.dropped`). A failed send ledgers `pollinate.hint.failed`
+with the error, never the bearer.
 
 ## Honeybee starting window
 
@@ -994,9 +1063,10 @@ Every activation, and so every job (`Job.deliveryId`), has a delivery id
 | source | part | deduped |
 |---|---|---|
 | schedule | `sched:<scheduled_at>` | yes |
-| webhook with a provider id | `wh:<id>` from the `deliveryIdHeader` header, else `x-github-delivery`, `svix-id`, `idempotency-key`, `x-pollinate-delivery` | yes |
+| webhook with a provider id | `wh:<id>` from the `deliveryIdHeader` header, else `x-github-delivery`, `linear-delivery`, `request-id` (Sentry), `svix-id`, `idempotency-key`, `x-pollinate-delivery`, else the string at `deliveryIdPath` in the body | yes |
 | webhook without one | `wh:<uuid>`; two identical bodies stay two deliveries | no |
-| poll | `poll:<checked_at>:<index>` | no |
+| poll item | `poll:id:<id>` from `itemIdPath`, else the `jsonpath` cursor id; `poll:off:<offset>` for `append-offset`; else `poll:h:<first 32 hex of sha256 of the item>` | yes |
+| poll, `emit = "per-poll"` | `poll:batch:<first 32 hex of sha256 of the item ids>` | yes |
 | `pol trigger --delivery-id <id>` | `<id>` | yes |
 | `pol trigger` | `manual:<uuid>` | no |
 | batched, debounced, throttle-collected job | `batch:<first 16 hex of sha256 of the member ids joined by newlines>` | no |
@@ -1010,6 +1080,14 @@ A crash between recording an id and running its job no longer loses the
 delivery (see Retry: admissions); a lost write of the record allows one
 duplicate. Receivers should key on
 `Idempotency-Key` / `{{delivery_id}}`.
+
+Polls record the new cursor only after every new item's delivery claim is
+durable (admitted), before the jobs run. A crash before that re-polls the same
+items with the same ids, and the claims dedupe them; a crash after it resumes
+the admitted deliveries. The content-hash fallback collapses identical items
+(e.g. two `OK` lines with a `hash` cursor) seen within the 72 h window into
+one; set `itemIdPath` or use `append-offset` when that matters. The old
+`poll:<checked_at>:<index>` format is gone; nothing should parse poll ids.
 
 ## Events stream
 
@@ -1085,6 +1163,7 @@ Append-only JSONL at `~/.pollinate/ledger.jsonl`; every entry has `ts` and
   (see One daemon per store)
 - `pollinate.jobs.{gc,store_warning}` · `pollinate.ledger.rotated` with `generation` (job/ledger retention, see Job retention and Events stream)
 - `pollinate.emit` (from `emit` actions)
+- `pollinate.hint.{failed,dropped}` (see Hints; carries `kind`, `job_id`, and `error` or `in_flight`)
 - `pollinate.hive.probed {path, version, ok, error?}` (daemon start, when a trigger uses hive; see Action kinds)
 - `pollinate.doctor.fixed {fixes}` (`pol doctor --fix` changed something; see Doctor)
 

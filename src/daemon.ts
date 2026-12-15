@@ -1,4 +1,5 @@
 import { ActionExecutor, executorOptionsFor, manualActivation } from "./actions.js";
+import { HintSender } from "./hints.js";
 import { ApiError, ApiServer, type ApiHost } from "./api.js";
 import { DEFAULT_DAEMON_CONFIG } from "./config.js";
 import { probeHive, triggerUsesHive } from "./hive-exec.js";
@@ -59,6 +60,7 @@ export class PollinateDaemon {
   private schedule?: ScheduleEngine;
   private poll?: PollEngine;
   private webhook?: WebhookServer;
+  private hints?: HintSender;
   private executor?: ActionExecutor;
   private health?: TriggerHealthMonitor;
   private config?: DaemonConfig;
@@ -180,6 +182,12 @@ export class PollinateDaemon {
     const executor = new ActionExecutor(this.store, executorOptionsFor(config));
     this.config = config;
     this.store.onJobAllocated = (triggerId) => this.noteJobAllocated(triggerId);
+    if (config.hints) {
+      const hints = new HintSender(this.store, config.hints);
+      this.hints = hints;
+      this.store.onJobTerminal = (job, cursor) => hints.jobTerminal(job, cursor);
+      executor.onEmit = (notice) => hints.emitted(notice);
+    }
     this.daemonConfigSignature = signatureForConfig(config);
     this.executor = executor;
     await this.eventTags.load().catch((error) => this.log(`event tag index load failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -221,6 +229,7 @@ export class PollinateDaemon {
       webhook_bind: config.webhook.bind,
       webhook_port: config.webhook.port,
       webhook_relay_enabled: Boolean(config.webhook.relay.secret),
+      hints_enabled: Boolean(config.hints),
       socket: apiSocketPath(this.store.root),
     });
     await this.log(
@@ -308,6 +317,8 @@ export class PollinateDaemon {
     await this.poll?.stop();
     await this.schedule?.stop();
     await this.delivery?.shutdown();
+    this.store.onJobTerminal = undefined;
+    await this.hints?.drain();
     await this.api?.stop().catch(() => undefined);
     await this.settleBackgroundTasks();
     await this.store.appendLedger({ event: "pollinate.daemon.stopped" });

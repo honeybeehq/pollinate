@@ -100,16 +100,16 @@ describe("poll cursors", () => {
 });
 
 describe("webhooks", () => {
-  test("validates HMAC signatures and applies transforms", () => {
+  test("validates HMAC signatures and applies transforms", async () => {
     const raw = Buffer.from(JSON.stringify({ message: { text: "hi", chat: { id: 42 } } }));
     const secret = "secret";
     const signature = `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
     const vercelSignature = createHmac("sha1", secret).update(raw).digest("hex");
     const spec = { path: "telegram", secret, transform: { text: "$.message.text", chat_id: "$.message.chat.id" } };
 
-    expect(validSignature(spec, raw, { "x-pollinate-signature": signature })).toBe(true);
-    expect(validSignature(spec, raw, { "x-vercel-signature": vercelSignature })).toBe(true);
-    expect(validSignature(spec, raw, { "x-pollinate-signature": "sha256=00" })).toBe(false);
+    expect(await validSignature(spec, raw, { "x-pollinate-signature": signature })).toBe(true);
+    expect(await validSignature(spec, raw, { "x-vercel-signature": vercelSignature })).toBe(true);
+    expect(await validSignature(spec, raw, { "x-pollinate-signature": "sha256=00" })).toBe(false);
     expect(applyWebhookTransform(spec, JSON.parse(raw.toString()))).toEqual({ text: "hi", chat_id: 42 });
   });
 
