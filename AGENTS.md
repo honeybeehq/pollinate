@@ -229,7 +229,7 @@ jsonpath = "$.items[*].id"   # without `items`: selects ids from the whole docum
 path = "github/myrepo/pr"    # served at /hook/<path>
 secret = "env:HOOK_SECRET"   # literal, env:NAME or hem:<path>#<field>; see Webhooks for signature headers
 deliveryIdHeader = "x-event-id"  # optional; provider header carrying a stable delivery id
-deliveryIdPath = "$.id"      # optional (delivery_id_path); JSONPath into the body, used when no header id is present (Stripe)
+deliveryIdPath = "$.id"      # optional (delivery_id_path); JSONPath into the signed body (Stripe). Precedence: deliveryIdHeader, then this body id, then the generic provider headers; with deliveryIdPath set the generic headers are ignored
 [trigger.source.webhook.transform]   # optional jsonpath remap of the payload
 title = "$.pull_request.title"
 
