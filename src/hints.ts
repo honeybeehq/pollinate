@@ -1,6 +1,6 @@
 import type { HintsConfig, Job, JsonValue } from "./types.js";
 import type { PollinateStore } from "./store.js";
-import { resolveSecret } from "./secrets.js";
+import { redactSecretValues, resolveSecret } from "./secrets.js";
 
 const HINT_TIMEOUT_MS = 3_000;
 const MAX_HINTS_IN_FLIGHT = 8;
@@ -57,10 +57,18 @@ export class HintSender {
 
   private async send(hint: Hint): Promise<void> {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (this.config.bearer) headers.authorization = `Bearer ${await resolveSecret(this.config.bearer)}`;
-    const response = await fetch(this.config.url, { method: "POST", headers, body: JSON.stringify(hint), signal: AbortSignal.timeout(HINT_TIMEOUT_MS) });
-    await response.body?.cancel().catch(() => undefined);
-    if (!response.ok) throw new Error(`hint receiver answered HTTP ${response.status}`);
+    const bearer = this.config.bearer ? await resolveSecret(this.config.bearer) : undefined;
+    if (bearer !== undefined && /[\r\n\0]/.test(bearer)) throw new Error("[hints].bearer contains characters that are not allowed in a header");
+    if (bearer !== undefined) headers.authorization = `Bearer ${bearer}`;
+    const secretValues = bearer === undefined ? [] : [bearer];
+    try {
+      const response = await fetch(this.config.url, { method: "POST", headers, body: JSON.stringify(hint), signal: AbortSignal.timeout(HINT_TIMEOUT_MS) });
+      await response.body?.cancel().catch(() => undefined);
+      if (!response.ok) throw new Error(`hint receiver answered HTTP ${response.status}`);
+    } catch (error) {
+      if (error instanceof Error && error.name !== "TimeoutError" && error.name !== "AbortError") throw new Error(redactSecretValues(error.message, secretValues));
+      throw error;
+    }
   }
 }
 

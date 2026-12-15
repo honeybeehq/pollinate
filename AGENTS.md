@@ -848,7 +848,12 @@ header values are redacted anyway).
   refs are invalidated and the request is retried once inside the same
   attempt (it does not count toward `[trigger.retry]`).
 - Errors name the ref, never the value. Secret values never reach logs, the
-  ledger, job files or API answers.
+  ledger, job files or API answers: a resolved header value is scrubbed to
+  `<redacted>` from transport errors and from response text the job keeps
+  (an endpoint echoing the credential), and a value containing CR, LF or NUL
+  is refused (`invalid_value`) before any request is sent.
+- An in-flight Hem read whose ref was invalidated never writes the cache, so
+  a stale read cannot replace a newer tombstone or error.
 
 ## Hints
 
@@ -1063,7 +1068,7 @@ Every activation, and so every job (`Job.deliveryId`), has a delivery id
 | source | part | deduped |
 |---|---|---|
 | schedule | `sched:<scheduled_at>` | yes |
-| webhook with a provider id | `wh:<id>` from the `deliveryIdHeader` header, else `x-github-delivery`, `linear-delivery`, `request-id` (Sentry), `svix-id`, `idempotency-key`, `x-pollinate-delivery`, else the string at `deliveryIdPath` in the body | yes |
+| webhook with a provider id | `wh:<id>` from the `deliveryIdHeader` header, else the string at `deliveryIdPath` in the (signed) body, else `x-github-delivery`, `linear-delivery`, `request-id` (Sentry), `svix-id`, `idempotency-key`, `x-pollinate-delivery`. With `deliveryIdPath` set, the generic headers are ignored, so an unsigned header cannot split a replayed signed body into new deliveries | yes |
 | webhook without one | `wh:<uuid>`; two identical bodies stay two deliveries | no |
 | poll item | `poll:id:<id>` from `itemIdPath`, else the `jsonpath` cursor id; `poll:off:<offset>` for `append-offset`; else `poll:h:<first 32 hex of sha256 of the item>` | yes |
 | poll, `emit = "per-poll"` | `poll:batch:<first 32 hex of sha256 of the item ids>` | yes |

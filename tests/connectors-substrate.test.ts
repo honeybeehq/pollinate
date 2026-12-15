@@ -22,6 +22,8 @@ case "$2" in
   project/apiary-connectors/linear) printf '%s\\n' "$(cat "${join(root, "hem-value")}" 2>/dev/null || echo ${FAKE_VALUE})" ;;
   project/apiary/pending) echo "pending_request_id       req-1"; echo "message                  approval required" ;;
   project/apiary/tombstone) echo "hem-tombstone:2026-12-15" ;;
+  project/apiary/race)
+    if mkdir "${join(root, "race-first")}" 2>/dev/null; then sleep 0.5; echo ${FAKE_VALUE}; else echo "hem-tombstone:2026-12-15"; fi ;;
   *) echo "not found" >&2; exit 3 ;;
 esac
 `;
@@ -74,6 +76,48 @@ describe("hem: secret refs", () => {
       delete process.env[HEM_TOKEN_ENV];
       clearSecretCache();
       await expect(resolveSecret("hem:project/apiary-connectors/linear#api_key")).rejects.toThrow("hem: VALHALL_HEM_TOKEN is not set");
+    });
+  });
+
+  test("an invalidated in-flight read cannot overwrite a newer tombstone", async () => {
+    await withFakeHem(async () => {
+      const ref = "hem:project/apiary/race#k";
+      const stale = resolveSecret(ref);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      invalidateSecret(ref);
+      await expect(resolveSecret(ref)).rejects.toMatchObject({ code: "hem_tombstoned" });
+      expect(await stale).toBe(FAKE_VALUE);
+      await expect(resolveSecret(ref)).rejects.toMatchObject({ code: "hem_tombstoned" });
+    });
+  });
+
+  test("http actions never persist a resolved secret from errors or echoed bodies", async () => {
+    await withFakeHem(async (root) => {
+      await withTempStore(async (store) => {
+        const server = createServer((request, response) => {
+          response.writeHead(500);
+          response.end(`you sent ${request.headers.authorization}`);
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        try {
+          const executor = new ActionExecutor(store, { contextTimeoutMs: 1000, commandTimeoutMs: 1000 });
+          const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+          const echoed = await executor
+            .executeAction({ kind: "http", method: "POST", url, headers: { authorization: "hem:project/apiary-connectors/linear#api_key" } })
+            .then(() => "resolved", (error: Error) => error.message);
+          expect(echoed).toContain("you sent <redacted>");
+          expect(echoed).not.toContain(FAKE_VALUE);
+          await writeFile(join(root, "hem-value"), `${FAKE_VALUE}\r\nx-injected: 1`);
+          invalidateSecret("hem:project/apiary-connectors/linear#api_key");
+          const injected = await executor
+            .executeAction({ kind: "http", method: "POST", url, headers: { authorization: "hem:project/apiary-connectors/linear#api_key" } })
+            .then(() => "resolved", (error: Error) => error.message);
+          expect(injected).toContain("not allowed in a header");
+          expect(injected).not.toContain(FAKE_VALUE);
+        } finally {
+          server.close();
+        }
+      });
     });
   });
 
@@ -166,7 +210,7 @@ describe("webhook providers", () => {
         action: { kind: "emit", subject: "stripe", payload: "{{event}}" },
       });
       await store.saveTrigger(trig);
-      const post = async () => {
+      const post = async (extraHeaders: Record<string, string> = {}) => {
         const executor = new ActionExecutor(store, { contextTimeoutMs: 1000, commandTimeoutMs: 1000 });
         const delivery = new DeliveryManager(store, executor);
         await delivery.init([trig]);
@@ -177,7 +221,7 @@ describe("webhook providers", () => {
           const response = await fetch(`http://127.0.0.1:${server.address()?.port}/hook/stripe`, {
             method: "POST",
             body: raw,
-            headers: { "stripe-signature": `t=${t},v1=${hex(`${t}.${raw.toString()}`)}` },
+            headers: { "stripe-signature": `t=${t},v1=${hex(`${t}.${raw.toString()}`)}`, ...extraHeaders },
           });
           const answer = (await response.json()) as { duplicate?: boolean; delivery_id: string };
           await waitForTerminalJobs(store, 1);
@@ -188,7 +232,7 @@ describe("webhook providers", () => {
         }
       };
       const first = await post();
-      const second = await post();
+      const second = await post({ "x-github-delivery": "attacker-chosen" });
       expect(first.delivery_id).toBe("stripe:wh:evt_1");
       expect(first.duplicate).toBeUndefined();
       expect(second).toMatchObject({ duplicate: true, delivery_id: "stripe:wh:evt_1" });

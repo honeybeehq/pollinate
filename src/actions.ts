@@ -18,7 +18,7 @@ import { executeRouter } from "./router.js";
 import { activationDeliveryIds, admitDelivery, deliveryIdFor, withDeliveryId } from "./delivery.js";
 import type { HealthRecorder } from "./health.js";
 import type { EmitNotice } from "./hints.js";
-import { SecretError, invalidateSecret, resolveSecretHeaders, type ResolvedHeaders } from "./secrets.js";
+import { SecretError, invalidateSecret, redactSecretValues, resolveSecretHeaders, type ResolvedHeaders } from "./secrets.js";
 
 export type ActionExecutorOptions = {
   contextTimeoutMs: number;
@@ -428,9 +428,11 @@ export class ActionExecutor {
           }
           try {
             const sent = await fetch(action.url, { method: action.method, headers: resolved.headers, body: action.body, signal: controller.signal });
-            return { response: sent, body: await readHttpBodyHead(sent, HTTP_BODY_KEEP_BYTES), hemRefs: resolved.hemRefs };
+            const head = await readHttpBodyHead(sent, HTTP_BODY_KEEP_BYTES);
+            return { response: sent, body: { ...head, text: redactSecretValues(head.text, resolved.secretValues) }, hemRefs: resolved.hemRefs };
           } catch (error) {
-            throw new ActionFailure(error instanceof Error ? error.message : String(error), [controller.signal.aborted ? "timeout" : "transport"]);
+            const message = redactSecretValues(error instanceof Error ? error.message : String(error), resolved.secretValues);
+            throw new ActionFailure(message, [controller.signal.aborted ? "timeout" : "transport"]);
           }
         };
         let sent = await send();

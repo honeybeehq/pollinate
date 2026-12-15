@@ -1,4 +1,5 @@
 import { execArgv } from "./process.js";
+import { REDACTED } from "./redact.js";
 
 export const HEM_TOKEN_ENV = "VALHALL_HEM_TOKEN";
 export const HEM_TOMBSTONE_PREFIX = "hem-tombstone:";
@@ -18,7 +19,8 @@ export type SecretErrorCode =
   | "hem_timeout"
   | "hem_approval_pending"
   | "hem_empty"
-  | "hem_tombstoned";
+  | "hem_tombstoned"
+  | "invalid_value";
 
 export class SecretError extends Error {
   constructor(
@@ -86,15 +88,22 @@ export function clearSecretCache(): void {
   lastFreshResolve.clear();
 }
 
-export type ResolvedHeaders = { headers: Record<string, string>; hemRefs: string[] };
+export type ResolvedHeaders = { headers: Record<string, string>; hemRefs: string[]; secretValues: string[] };
 
 export async function resolveSecretHeaders(headers: Record<string, string> | undefined): Promise<ResolvedHeaders> {
   const resolved: Record<string, string> = {};
   const hemRefs = new Set<string>();
+  const secretValues = new Set<string>();
+  const resolveHeaderSecret = async (ref: string) => {
+    if (isHemRef(ref)) hemRefs.add(ref);
+    const secret = await resolveSecret(ref);
+    if (/[\r\n\0]/.test(secret)) throw new SecretError(ref, "invalid_value", `${ref} contains characters that are not allowed in a header`);
+    secretValues.add(secret);
+    return secret;
+  };
   for (const [name, value] of Object.entries(headers ?? {})) {
     if (isSecretRef(value)) {
-      if (isHemRef(value)) hemRefs.add(value);
-      resolved[name] = await resolveSecret(value);
+      resolved[name] = await resolveHeaderSecret(value);
       continue;
     }
     const refs = [...value.matchAll(SECRET_PLACEHOLDER_RE)].map((match) => match[1]);
@@ -104,32 +113,29 @@ export async function resolveSecretHeaders(headers: Record<string, string> | und
     }
     const values = new Map<string, string>();
     for (const ref of refs) {
-      if (isHemRef(ref)) hemRefs.add(ref);
-      if (!values.has(ref)) values.set(ref, await resolveSecret(ref));
+      if (!values.has(ref)) values.set(ref, await resolveHeaderSecret(ref));
     }
     resolved[name] = value.replace(SECRET_PLACEHOLDER_RE, (_literal, ref: string) => values.get(ref) ?? "");
   }
-  return { headers: resolved, hemRefs: [...hemRefs] };
+  return { headers: resolved, hemRefs: [...hemRefs], secretValues: [...secretValues] };
 }
 
-export function secretRefsInHeaders(headers: Record<string, string> | undefined): string[] {
-  const refs: string[] = [];
-  for (const value of Object.values(headers ?? {})) {
-    if (isSecretRef(value)) refs.push(value);
-    else for (const match of value.matchAll(SECRET_PLACEHOLDER_RE)) refs.push(match[1]);
-  }
-  return refs;
+export function redactSecretValues(text: string, secretValues: readonly string[]): string {
+  let out = text;
+  for (const secret of secretValues) if (secret) out = out.split(secret).join(REDACTED);
+  return out;
 }
 
 function readThroughHem(ref: string): Promise<string> {
-  const pending = readHem(ref).then(
+  const owns = () => cache.get(ref)?.pending === pending;
+  const pending: Promise<string> = readHem(ref).then(
     (value) => {
-      cache.set(ref, { at: Date.now(), value });
+      if (owns()) cache.set(ref, { at: Date.now(), value });
       return value;
     },
     (error: unknown) => {
       const failure = error instanceof SecretError ? error : new SecretError(ref, "hem_failed", `hem: could not resolve ${ref}`);
-      cache.set(ref, { at: Date.now(), error: failure });
+      if (owns()) cache.set(ref, { at: Date.now(), error: failure });
       throw failure;
     },
   );

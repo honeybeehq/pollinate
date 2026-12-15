@@ -145,7 +145,7 @@ export class WebhookServer {
         send(response, 400, { error: "invalid json" });
         return;
       }
-      const providerId = providerDeliveryId(trigger.source.webhook, request.headers) ?? bodyDeliveryId(trigger.source.webhook, payload);
+      const providerId = providerDeliveryId(trigger.source.webhook, request.headers, payload);
       const deliveryId = deliveryIdFor(trigger.id, `wh:${providerId ?? randomUUID()}`);
       const duplicate = async () => {
         send(response, 202, { accepted: true, duplicate: true, trigger_id: trigger.id, delivery_id: deliveryId });
@@ -321,9 +321,12 @@ function validHexHmacSignature(algorithm: "sha1" | "sha256", secret: string, raw
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function providerDeliveryId(spec: WebhookSpec, headers: IncomingMessage["headers"]): string | undefined {
-  const names = spec.deliveryIdHeader ? [spec.deliveryIdHeader.toLowerCase(), ...PROVIDER_DELIVERY_HEADERS] : PROVIDER_DELIVERY_HEADERS;
-  for (const name of names) {
+function providerDeliveryId(spec: WebhookSpec, headers: IncomingMessage["headers"], payload: JsonValue): string | undefined {
+  const configured = spec.deliveryIdHeader ? headerValue(headers[spec.deliveryIdHeader.toLowerCase()])?.trim() : undefined;
+  if (configured) return configured;
+  const fromBody = bodyDeliveryId(spec, payload);
+  if (fromBody || spec.deliveryIdPath) return fromBody;
+  for (const name of PROVIDER_DELIVERY_HEADERS) {
     const value = headerValue(headers[name])?.trim();
     if (value) return value;
   }

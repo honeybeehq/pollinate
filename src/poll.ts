@@ -6,7 +6,7 @@ import type { HealthRecorder } from "./health.js";
 import { PollinateStore } from "./store.js";
 import { execShell, stderrTail } from "./process.js";
 import { selectJsonPath, selectJsonPathArray } from "./jsonpath.js";
-import { invalidateSecret, resolveSecretHeaders } from "./secrets.js";
+import { invalidateSecret, redactSecretValues, resolveSecretHeaders } from "./secrets.js";
 import { nowIso, parseDuration, stableStringify } from "./time.js";
 
 export const POLL_BACKOFF_AFTER_ERRORS = 2;
@@ -246,10 +246,12 @@ export async function fetchPoll(spec: PollSpec, cwd?: string, execution?: Execut
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref();
   const request = spec.fetch;
+  const secretValues: string[] = [];
   const send = async () => {
-    const { headers, hemRefs } = await resolveSecretHeaders(request.headers);
+    const { headers, hemRefs, secretValues: used } = await resolveSecretHeaders(request.headers);
+    secretValues.push(...used);
     const response = await fetch(request.url, { method: request.method ?? "GET", headers, body: request.body, signal: controller.signal });
-    return { response, text: await response.text(), hemRefs };
+    return { response, text: redactSecretValues(await response.text(), secretValues), hemRefs };
   };
   try {
     let { response, text, hemRefs } = await send();
@@ -261,6 +263,7 @@ export async function fetchPoll(spec: PollSpec, cwd?: string, execution?: Execut
     return text;
   } catch (error) {
     if (isAbortError(error)) throw new Error(`poll HTTP timed out after ${timeoutMs}ms`);
+    if (secretValues.length && error instanceof Error) throw new Error(redactSecretValues(error.message, secretValues));
     throw error;
   } finally {
     clearTimeout(timer);
